@@ -1,0 +1,218 @@
+name: publish
+
+# A release here starts as a prerelease with the archives, their checksums and the .NET tool package, all built
+# elsewhere. This workflow installs it on every platform, and only when that works does it publish the version:
+#   - a prerelease version (0.1.0-rc.1) goes to npm under `next`, and to NuGet;
+#   - a final version goes to npm and NuGet; the newest one is also `latest` on npm, the latest release here, and
+#     the version in Homebrew.
+# The tag reaches run: scripts only through env, never through ${{ }} interpolation.
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+env:
+  TAG: ${{ github.event.release.tag_name }}
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+  DOTNET_NOLOGO: '1'
+
+jobs:
+  test:
+    name: install on ${{ matrix.rid }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { rid: linux-x64,   os: ubuntu-latest }
+          - { rid: linux-arm64, os: ubuntu-24.04-arm }
+          - { rid: osx-x64,     os: macos-15-intel }
+          - { rid: osx-arm64,   os: macos-latest }
+          - { rid: win-x64,     os: windows-latest }
+          - { rid: win-arm64,   os: windows-11-arm }
+    env:
+      RID: ${{ matrix.rid }}
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install and run (macOS, Linux)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          ODYSSEY_VERSION="${TAG#v}" ./install.sh | tee install.log
+          grep -F "($RID)" install.log
+          installed="$("$HOME/.odyssey/bin/odyssey" --version)"
+          [[ "${installed%%+*}" == "${TAG#v}" ]]
+          "$HOME/.odyssey/bin/odyssey" --help > /dev/null
+
+      # Windows PowerShell 5.1, the one every Windows has.
+      - name: Install and run (Windows)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $version = $env:TAG -replace '^v', ''
+          .\install.ps1 -Version $version 6>&1 | Tee-Object -Variable log
+          if (-not ("$log".Contains("($env:RID)"))) { throw "installed another platform than $env:RID" }
+          $odyssey = Join-Path $env:USERPROFILE '.odyssey\bin\odyssey.exe'
+          if (("$(& $odyssey --version)" -split '\+')[0] -ne $version) { throw "odyssey does not say it is $version" }
+          & $odyssey --help | Out-Null
+          exit $LASTEXITCODE
+
+  release:
+    name: finish the release
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # attaching the Homebrew formula and making a final version the latest release
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+
+    outputs:
+      channel: ${{ steps.channel.outputs.channel }}
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Attach the Homebrew formula
+        run: |
+          gh release download "$TAG" --pattern '*.sha256' --dir checksums
+          ./homebrew-formula.sh "$TAG" checksums > odyssey.rb
+          ruby -c odyssey.rb
+          gh release upload "$TAG" odyssey.rb --clobber
+
+      # `previous` is a fix for an older version line: it must not replace a newer latest version.
+      - name: Choose the channel
+        id: channel
+        run: |
+          finals="$(gh release list --exclude-drafts --exclude-pre-releases --limit 1000 --json tagName --jq '.[].tagName')"
+          newest="$(printf '%s\n' "$finals" "$TAG" | sort -V | tail -n 1)"
+          if [[ "$TAG" == *-* ]]; then channel=next
+          elif [[ "$newest" == "$TAG" ]]; then channel=latest
+          else channel=previous
+          fi
+          echo "channel=$channel" | tee -a "$GITHUB_OUTPUT"
+
+      - name: Mark a final version as final
+        if: steps.channel.outputs.channel != 'next'
+        env:
+          CHANNEL: ${{ steps.channel.outputs.channel }}
+        run: |
+          latest=false
+          if [[ "$CHANNEL" == latest ]]; then latest=true; fi
+          gh release edit "$TAG" --prerelease=false --latest="$latest"
+
+  # Homebrew has no prerelease channel. To try a prerelease there, use the odyssey.rb attached to it.
+  homebrew:
+    name: Update the Homebrew tap
+    needs: release
+    if: needs.release.outputs.channel == 'latest'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Replace Formula/odyssey.rb
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern odyssey.rb
+          # The contents API needs the current file's SHA to replace it.
+          file=repos/odyscan/homebrew-tap/contents/Formula/odyssey.rb
+          sha="$(gh api "$file" --jq .sha 2> /dev/null || true)"
+          args=(--method PUT "$file" -f message="odyssey ${TAG#v}" -f content="$(base64 -w0 odyssey.rb)")
+          if [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then args+=(-f sha="$sha"); fi
+          gh api "${args[@]}" --jq .commit.html_url
+
+  # NuGet and npm use Trusted Publishing: each trades this job's OIDC token for a short-lived one, so no key is stored.
+  nuget:
+    name: Publish the .NET tool
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # Trusted Publishing login
+
+    steps:
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: 11.0.x
+
+      - name: Install the tool from the package and run it
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern '*.nupkg' --dir package
+          dotnet tool install Odyscan.Odyssey --version "${TAG#v}" --source "$PWD/package" --tool-path tool
+          installed="$(tool/odyssey --version)"
+          [[ "${installed%%+*}" == "${TAG#v}" ]]
+
+      - name: Log in to nuget.org
+        id: login
+        uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841 # v1.2.0
+        with:
+          user: odyscan
+
+      # A version that is already there fails: NuGet versions can't change, so it would keep the old files.
+      - name: Push to nuget.org
+        env:
+          NUGET_API_KEY: ${{ steps.login.outputs.NUGET_API_KEY }}
+        run: >
+          dotnet nuget push "package/Odyscan.Odyssey.${TAG#v}.nupkg"
+          --source https://api.nuget.org/v3/index.json --api-key "$NUGET_API_KEY"
+
+  npm:
+    name: Publish to npm
+    needs: release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # Trusted Publishing login
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Trusted Publishing needs npm 11.5.1 or later, which Node 22 does not ship.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+
+      - name: Build the packages and run odyssey from them
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$TAG" --pattern 'odyssey-*' --dir archives
+          node npm/build-packages.mjs "${TAG#v}" archives npm-packages
+          scope=smoke/node_modules/@odyscan
+          mkdir -p "$scope"
+          cp -r npm-packages/odyssey npm-packages/odyssey-linux-x64 "$scope"
+          installed="$(node "$scope/odyssey/lib/odyssey.js" --version)"
+          [[ "${installed%%+*}" == "${TAG#v}" ]]
+
+      # @odyscan/odyssey goes last, so it never names a platform package that is not there yet. A re-run skips what
+      # the first run published; the same version with other content fails.
+      - name: Publish the packages
+        env:
+          CHANNEL: ${{ needs.release.outputs.channel }}
+        run: |
+          for folder in ./npm-packages/odyssey-* ./npm-packages/odyssey; do
+            packed="$(npm pack "$folder" --dry-run --json)"
+            name="$(jq -r '.[].name' <<< "$packed")"
+            integrity="$(jq -r '.[].integrity' <<< "$packed")"
+            published="$(npm view "$name@${TAG#v}" dist.integrity 2> /dev/null || true)"
+            if [[ "$published" == "$integrity" ]]; then
+              echo "$name ${TAG#v} is already published"
+              continue
+            fi
+            npm publish "$folder" --access public --tag "$CHANNEL"
+          done
