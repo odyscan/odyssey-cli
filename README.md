@@ -4,8 +4,9 @@
 platform the dependencies it found, and shows you their breaking changes. It works with on-prem and hosted
 Odyssey installs.
 
-This repository holds only the released files. The first release is not out yet.
+This repository holds the released files and what installs them, not the source code.
 
+- **Install:** [every way to install it](https://docs.odyscan.com/platform/odyssey-cli/install)
 - **Documentation:** [docs.odyscan.com](https://docs.odyscan.com/platform/odyssey-cli/)
 - **Security reports:** security@odyscan.com
 

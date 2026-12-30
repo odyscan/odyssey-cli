@@ -1,0 +1,28 @@
+{
+  "name": "@odyscan/odyssey",
+  "version": "0.0.0-dev",
+  "description": "The command-line tool for the Odyssey platform: finds the breaking changes in your dependencies",
+  "license": "SEE LICENSE IN LICENSE.md",
+  "keywords": ["dependency", "changelog", "nuget", "npm", "cli", "odyscan"],
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/odyscan/odyssey-cli.git",
+    "directory": "npm"
+  },
+  "homepage": "https://docs.odyscan.com/platform/odyssey-cli/",
+  "bin": {
+    "odyssey": "lib/odyssey.js"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "files": [
+    "lib/",
+    "LICENSE.md",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  }
+}
